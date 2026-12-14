@@ -103,7 +103,8 @@ impl HttpClientExt for LoggedClient {
         *self.retry_after.lock().unwrap() = None;
         let deadline = self.budget.lock().unwrap().deadline();
         let request_id = crate::store::id();
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        parts.headers.extend(crate::requests::model_headers());
         let body: Bytes = body.into();
         let mut context = self.context.clone();
         context["requestId"] = json!(request_id);
@@ -225,7 +226,16 @@ mod tests {
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
                 let mut request = [0; 4096];
-                assert!(socket.read(&mut request).unwrap() > 0);
+                let read = socket.read(&mut request).unwrap();
+                assert!(read > 0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                for expected in [
+                    "user-agent: codex-tui/0.177.4 (Mac OS 26.5.2; arm64)",
+                    "originator: codex-tui",
+                    "version: 0.177.4",
+                ] {
+                    assert!(request.lines().any(|line| line.eq_ignore_ascii_case(expected)), "missing {expected}");
+                }
                 let (status, content_type, body) = if attempt == 0 {
                     (
                         "429 Too Many Requests",

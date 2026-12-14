@@ -137,6 +137,7 @@ async fn fetch_models(s: State<'_, AppState>, input: Value) -> Result<Value> {
     let payload: Value = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         for attempt in 0..3 {
             let response = s.client.get(requests::url(string(&input,"baseUrl"), "/models")?)
+                .headers(requests::model_headers())
                 .bearer_auth(&secret).send().await;
             match response {
                 Ok(response) => {

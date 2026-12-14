@@ -8,6 +8,17 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tauri::{Emitter, State};
+pub fn model_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderName, HeaderValue};
+    [
+        ("user-agent", "codex-tui/0.177.4 (Mac OS 26.5.2; arm64)"),
+        ("originator", "codex-tui"),
+        ("version", "0.177.4"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value)))
+    .collect()
+}
 pub fn url(base: &str, path: &str) -> Result<String> {
     let base = base.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
@@ -112,7 +123,7 @@ pub async fn generate(
             } else {
                 if !string(&session,"systemPrompt").is_empty() {history.insert(0,json!({"role":"system","content":session["systemPrompt"]}));}
                 history.push(json!({"role":"user","content":text.trim()}));
-                let response=s.client.post(url(string(&provider,"baseUrl"),"/chat/completions")?).bearer_auth(&secret).json(&json!({"model":model,"stream":true,"messages":history})).send().await.map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
+                let response=s.client.post(url(string(&provider,"baseUrl"),"/chat/completions")?).headers(model_headers()).bearer_auth(&secret).json(&json!({"model":model,"stream":true,"messages":history})).send().await.map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
                 let mut stream=response.bytes_stream(); let mut buffer=Vec::new(); let mut content=String::new();
                 while let Some(chunk)=stream.next().await {
                     buffer.extend_from_slice(&chunk.map_err(|e|e.to_string())?);
@@ -254,7 +265,7 @@ async fn create_image_request(
             .post(url(string(provider, "baseUrl"), "/images/generations")?)
             .json(&json!({"model":model,"prompt":prompt,"n":1,"response_format":"b64_json"}))
     };
-    let request=request.bearer_auth(secret).build().map_err(|e|e.to_string())?;
+    let request=request.headers(model_headers()).bearer_auth(secret).build().map_err(|e|e.to_string())?;
     crate::diagnostics::write("image.request",json!({"context":context,"url":request.url().as_str(),"method":"POST","headers":request.headers().iter().map(|(k,v)|(k.to_string(),json!(v.to_str().unwrap_or("")))).collect::<serde_json::Map<_,_>>(),"body":{"model":model,"prompt":prompt,"n":1,"response_format":"b64_json","references":references,"mask":mask,"marker":marker}}));
     let response = s.client.execute(request).await.map_err(|e|format!("{e}: {}",e.source().map(ToString::to_string).unwrap_or_default()))?;
     let status=response.status();
@@ -378,11 +389,18 @@ mod tests {
                         }
                     }
                 }
+                let request = String::from_utf8_lossy(&bytes);
+                for expected in [
+                    "user-agent: codex-tui/0.177.4 (Mac OS 26.5.2; arm64)",
+                    "originator: codex-tui",
+                    "version: 0.177.4",
+                ] {
+                    assert!(request.lines().any(|line| line.eq_ignore_ascii_case(expected)), "missing {expected}");
+                }
                 if request_index == 0 {
                     write!(socket,"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     continue;
                 }
-                let request = String::from_utf8_lossy(&bytes);
                 assert!(request
                     .to_lowercase()
                     .contains("authorization: bearer test-key"));
