@@ -95,6 +95,8 @@ npm run dev
 
 PSD 编辑使用 [PhotoCraft](https://github.com/storytold/photocraft)，以 sidecar 形式随应用打包。`src-tauri/photocraft.json` 固定其提交和 Rust 工具链版本；`npm run build:photocraft` 拉取该提交，必要时用 rustup 安装工具链，并将程序及其许可证文件写入 `src-tauri/binaries/`（已加入 gitignore）。`npm run build` 会自动执行这一步。`npm run dev` 和 `npm run test:rust` 不依赖它，此时 PSD 编辑不可用，集成测试会跳过。可设置 `HAMSTER_PHOTOCRAFT_CLI` 使用其他程序、`HAMSTER_PHOTOCRAFT_SRC` 构建本地代码，或 `HAMSTER_TEST_PSD` 用真实 PSD 运行集成测试。每周的工作流会在测试通过后提交更新固定版本的 PR。
 
+从终端启动时，可通过 `OPENAI_ORGANIZATION`、`OPENAI_PROJECT` 选择 OpenAI 资源；这两个请求头仅发送到 `https://api.openai.com` 的 443 端口。模型请求携带会话和请求标识用于诊断，认证继续使用配置的 Provider API Key。
+
 ### 发布
 
 在干净的 `main` 分支执行：

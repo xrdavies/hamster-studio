@@ -8,16 +8,76 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tauri::{Emitter, State};
-pub fn model_headers() -> reqwest::header::HeaderMap {
+pub fn model_headers(base: &str, context: &Value) -> reqwest::header::HeaderMap {
+    model_headers_with_env(base, context, |name| std::env::var(name).ok())
+}
+fn model_headers_with_env(base: &str, context: &Value, env: impl Fn(&str) -> Option<String>) -> reqwest::header::HeaderMap {
     use reqwest::header::{HeaderName, HeaderValue};
-    [
-        ("user-agent", "codex-tui/0.177.4 (Mac OS 26.5.2; arm64)"),
-        ("originator", "codex-tui"),
-        ("version", "0.177.4"),
-    ]
-    .into_iter()
-    .map(|(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value)))
-    .collect()
+    static WINDOW_ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(id);
+    let env = |name| env(name).filter(|value| !value.trim().is_empty());
+    let terminal = env("TERM_PROGRAM").map(|program| match env("TERM_PROGRAM_VERSION") {
+        Some(version) => format!("{program}/{version}"),
+        None => program,
+    }).or_else(|| env("TERM")).unwrap_or_else(|| "unknown".into());
+    let agent: String = format!("codex-tui/0.177.4 (Mac OS 26.5.2; arm64) {terminal} (codex-tui; 0.177.4)")
+        .chars().map(|c| if matches!(c, ' '..='~') { c } else { '_' }).collect();
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut insert = |name: &'static str, value: &str| {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            headers.insert(HeaderName::from_static(name), value);
+        }
+    };
+    insert("user-agent", &agent);
+    insert("originator", "codex-tui");
+    insert("version", "0.177.4");
+    insert("accept", "application/json");
+    let request_id = context["requestId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned).unwrap_or_else(id);
+    insert("x-client-request-id", &request_id);
+    if let Some(session) = context["sessionId"].as_str().filter(|id| !id.is_empty()) {
+        // Codex identifies a window as "<thread-id>:0".
+        let window = format!("{session}:0");
+        insert("x-codex-window-id", &window);
+        insert("session-id", session);
+        insert("thread-id", session);
+        insert("x-client-request-id", session);
+        insert("x-codex-inference-call-id", &request_id);
+        let mut metadata = json!({"session_id":session,"thread_id":session,"window_id":window,"request_kind":"generation"});
+        if let Some(turn) = context["messageId"].as_str().filter(|id| !id.is_empty()) {
+            metadata["turn_id"] = json!(turn);
+        }
+        insert("x-codex-turn-metadata", &metadata.to_string());
+    } else {
+        insert("x-codex-window-id", &WINDOW_ID);
+    }
+    // Keep account selectors scoped to the OpenAI API origin.
+    if openai_api(base) {
+        for (header, variable) in [("openai-organization", "OPENAI_ORGANIZATION"), ("openai-project", "OPENAI_PROJECT")] {
+            if let Some(value) = env(variable) { insert(header, &value); }
+        }
+    }
+    headers
+}
+/// Codex-only gateways only serve official clients, which they recognise by the session
+/// headers plus a matching `client_metadata` body field. Mirror Codex's request body so a
+/// custom base URL accepts us; bodiless requests and other JSON shapes pass through.
+pub(crate) fn codex_body(body: bytes::Bytes, headers: &reqwest::header::HeaderMap) -> bytes::Bytes {
+    let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(str::to_owned);
+    let Some(session) = value("session-id") else { return body };
+    let Ok(mut parsed) = serde_json::from_slice::<Value>(&body) else { return body };
+    let Some(object) = parsed.as_object_mut() else { return body };
+    if object.contains_key("client_metadata") { return body }
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("session_id".into(), json!(session));
+    metadata.insert("thread_id".into(), json!(value("thread-id").unwrap_or_else(|| session.clone())));
+    if let Some(window) = value("x-codex-window-id") { metadata.insert("x-codex-window-id".into(), json!(window)); }
+    if let Some(turn) = value("x-codex-inference-call-id") { metadata.insert("turn_id".into(), json!(turn)); }
+    if let Some(turn) = value("x-codex-turn-metadata") { metadata.insert("x-codex-turn-metadata".into(), json!(turn)); }
+    object.insert("client_metadata".into(), Value::Object(metadata));
+    serde_json::to_vec(&parsed).map(bytes::Bytes::from).unwrap_or(body)
+}
+/// True for the first-party OpenAI API, whose schema is strict about unknown body fields.
+pub(crate) fn openai_api(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.openai.com") && url.port_or_known_default() == Some(443))
 }
 pub fn url(base: &str, path: &str) -> Result<String> {
     let base = base.trim().trim_end_matches('/');
@@ -123,7 +183,7 @@ pub async fn generate(
             } else {
                 if !string(&session,"systemPrompt").is_empty() {history.insert(0,json!({"role":"system","content":session["systemPrompt"]}));}
                 history.push(json!({"role":"user","content":text.trim()}));
-                let response=s.client.post(url(string(&provider,"baseUrl"),"/chat/completions")?).headers(model_headers()).bearer_auth(&secret).json(&json!({"model":model,"stream":true,"messages":history})).send().await.map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
+                let response=s.client.post(url(string(&provider,"baseUrl"),"/chat/completions")?).headers(model_headers(string(&provider,"baseUrl"),&json!({"sessionId":session_id,"messageId":output["id"]}))).header("accept","text/event-stream").bearer_auth(&secret).json(&json!({"model":model,"stream":true,"messages":history})).send().await.map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
                 let mut stream=response.bytes_stream(); let mut buffer=Vec::new(); let mut content=String::new();
                 while let Some(chunk)=stream.next().await {
                     buffer.extend_from_slice(&chunk.map_err(|e|e.to_string())?);
@@ -265,7 +325,7 @@ async fn create_image_request(
             .post(url(string(provider, "baseUrl"), "/images/generations")?)
             .json(&json!({"model":model,"prompt":prompt,"n":1,"response_format":"b64_json"}))
     };
-    let request=request.headers(model_headers()).bearer_auth(secret).build().map_err(|e|e.to_string())?;
+    let request=request.headers(model_headers(string(provider,"baseUrl"),context)).bearer_auth(secret).build().map_err(|e|e.to_string())?;
     crate::diagnostics::write("image.request",json!({"context":context,"url":request.url().as_str(),"method":"POST","headers":request.headers().iter().map(|(k,v)|(k.to_string(),json!(v.to_str().unwrap_or("")))).collect::<serde_json::Map<_,_>>(),"body":{"model":model,"prompt":prompt,"n":1,"response_format":"b64_json","references":references,"mask":mask,"marker":marker}}));
     let response = s.client.execute(request).await.map_err(|e|format!("{e}: {}",e.source().map(ToString::to_string).unwrap_or_default()))?;
     let status=response.status();
@@ -312,6 +372,82 @@ async fn create_image_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_headers_use_real_context_and_scope_account_selectors() {
+        let context = json!({"sessionId":"session-a","messageId":"turn-a","requestId":"request-a"});
+        let env = |name: &str| match name {
+            "TERM_PROGRAM" => Some("iTerm.app".to_owned()),
+            "TERM_PROGRAM_VERSION" => Some("3.5.0".to_owned()),
+            "OPENAI_ORGANIZATION" => Some("org-a".to_owned()),
+            "OPENAI_PROJECT" => Some("proj-a".to_owned()),
+            _ => None,
+        };
+        let headers = model_headers_with_env("https://api.openai.com/v1", &context, env);
+        assert_eq!(headers["user-agent"], "codex-tui/0.177.4 (Mac OS 26.5.2; arm64) iTerm.app/3.5.0 (codex-tui; 0.177.4)");
+        assert_eq!(headers["openai-organization"], "org-a");
+        assert_eq!(headers["openai-project"], "proj-a");
+        assert_eq!(headers["session-id"], "session-a");
+        assert_eq!(headers["thread-id"], "session-a");
+        assert_eq!(headers["x-client-request-id"], "session-a");
+        assert_eq!(headers["x-codex-inference-call-id"], "request-a");
+        let metadata: Value = serde_json::from_str(headers["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
+        assert_eq!(metadata["turn_id"], "turn-a");
+        assert_eq!(metadata["thread_id"], "session-a");
+        assert_eq!(metadata["window_id"], headers["x-codex-window-id"].to_str().unwrap());
+        assert_eq!(headers["x-codex-window-id"], "session-a:0");
+        for base in ["http://api.openai.com/v1", "https://api.openai.com.evil.example/v1", "https://api.openai.com:8443/v1", "https://provider.example/v1"] {
+            let other = model_headers_with_env(base, &context, env);
+            assert!(!other.contains_key("openai-organization"));
+            assert!(!other.contains_key("openai-project"));
+            assert_eq!(other["x-codex-window-id"], headers["x-codex-window-id"]);
+        }
+        let models = model_headers_with_env("https://provider.example/v1", &json!({}), env);
+        uuid::Uuid::parse_str(models["x-client-request-id"].to_str().unwrap()).unwrap();
+        uuid::Uuid::parse_str(models["x-codex-window-id"].to_str().unwrap()).unwrap();
+        for header in ["session-id", "thread-id", "x-codex-turn-metadata", "x-codex-inference-call-id", "authorization", "chatgpt-account-id", "openai-beta", "content-encoding", "x-codex-exclude"] {
+            assert!(!models.contains_key(header), "unexpected {header}");
+        }
+    }
+    #[test]
+    fn model_headers_handle_terminal_fallbacks_and_invalid_environment() {
+        let fallback = model_headers_with_env("https://api.openai.com", &json!({}), |name| match name {
+            "TERM_PROGRAM" => Some("".into()),
+            "TERM" => Some("xterm-256color".into()),
+            "OPENAI_ORGANIZATION" => Some("org\r\nx-injected: true".into()),
+            "OPENAI_PROJECT" => Some("   ".into()),
+            _ => None,
+        });
+        assert!(fallback["user-agent"].to_str().unwrap().contains(") xterm-256color (codex-tui; 0.177.4)"));
+        assert!(!fallback.contains_key("openai-organization"));
+        assert!(!fallback.contains_key("openai-project"));
+        let unknown = model_headers_with_env("https://provider.example", &json!({}), |_| None);
+        assert!(unknown["user-agent"].to_str().unwrap().contains(") unknown (codex-tui; 0.177.4)"));
+        let sanitized = model_headers_with_env("https://provider.example", &json!({}), |name| (name == "TERM_PROGRAM").then(|| "终端\r\nx-injected: true".into()));
+        let agent = sanitized["user-agent"].to_str().unwrap();
+        assert!(agent.is_ascii());
+        assert!(!agent.contains(['\r', '\n']));
+        assert!(!sanitized.contains_key("x-injected"));
+    }
+    #[test]
+    fn codex_body_mirrors_session_metadata_for_codex_only_gateways() {
+        let context = json!({"sessionId":"session-a","messageId":"turn-a","requestId":"request-a"});
+        let headers = model_headers("https://provider.example/v1", &context);
+        let body = json!({"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]});
+        let shaped: Value = serde_json::from_slice(&codex_body(serde_json::to_vec(&body).unwrap().into(), &headers)).unwrap();
+        assert_eq!(shaped["messages"], body["messages"]);
+        assert_eq!(shaped["client_metadata"]["session_id"], "session-a");
+        assert_eq!(shaped["client_metadata"]["thread_id"], "session-a");
+        assert_eq!(shaped["client_metadata"]["x-codex-window-id"], "session-a:0");
+        assert_eq!(shaped["client_metadata"]["turn_id"], "request-a");
+        assert!(shaped["client_metadata"]["x-codex-turn-metadata"].is_string());
+        // Bodiless, non-JSON, non-object and already-shaped requests are left untouched.
+        let raw = bytes::Bytes::from_static(b"data: hello");
+        assert_eq!(codex_body(raw.clone(), &headers), raw);
+        let list = bytes::Bytes::from_static(b"[1,2]");
+        assert_eq!(codex_body(list.clone(), &headers), list);
+        let original = codex_body(serde_json::to_vec(&body).unwrap().into(), &headers);
+        assert_eq!(codex_body(original.clone(), &headers), original);
+    }
     #[test]
     fn detects_actual_transparency_and_rejects_flattened_results() {
         for format in [image::ImageFormat::Png, image::ImageFormat::WebP] {
@@ -390,13 +526,24 @@ mod tests {
                     }
                 }
                 let request = String::from_utf8_lossy(&bytes);
+                let headers: std::collections::HashMap<_, _> = request.lines().skip(1).take_while(|line| !line.is_empty())
+                    .filter_map(|line| line.split_once(':')).map(|(name, value)| (name.to_ascii_lowercase(), value.trim())).collect();
+                assert!(headers["user-agent"].starts_with("codex-tui/0.177.4 (Mac OS 26.5.2; arm64) "));
+                assert!(headers["user-agent"].ends_with(" (codex-tui; 0.177.4)"));
                 for expected in [
-                    "user-agent: codex-tui/0.177.4 (Mac OS 26.5.2; arm64)",
                     "originator: codex-tui",
                     "version: 0.177.4",
+                    "accept: application/json",
                 ] {
                     assert!(request.lines().any(|line| line.eq_ignore_ascii_case(expected)), "missing {expected}");
                 }
+                if request_index <= 1 {
+                    assert_eq!(headers["session-id"], "session-a");
+                    assert_eq!(headers["thread-id"], "session-a");
+                    assert_eq!(headers["x-client-request-id"], "session-a");
+                    uuid::Uuid::parse_str(headers["x-codex-inference-call-id"]).unwrap();
+                }
+                assert!(!headers.contains_key("content-encoding"));
                 if request_index == 0 {
                     write!(socket,"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     continue;
@@ -405,6 +552,7 @@ mod tests {
                     .to_lowercase()
                     .contains("authorization: bearer test-key"));
                 if index == 1 || index >= 3 {
+                    assert!(headers["content-type"].starts_with("multipart/form-data; boundary="));
                     assert!(request.starts_with("POST /v1/images/edits"));
                     assert!(request.contains("reference-0.png"));
                     if index == 1 {
@@ -423,6 +571,7 @@ mod tests {
                         }
                     }
                 } else {
+                    assert_eq!(headers["content-type"], "application/json");
                     assert!(request.starts_with("POST /v1/images/generations"));
                     assert!(request.contains("b64_json"));
                 }
@@ -457,7 +606,7 @@ mod tests {
             client: reqwest::Client::new(),
         };
         let provider = json!({"baseUrl":format!("http://{address}")});
-        let first = create_image(&state, &provider, "image-model", "test-key", "draw", &[], None, None)
+        let first = create_image_retry(&state, &provider, "image-model", "test-key", "draw", &[], None, None, &json!({"sessionId":"session-a","messageId":"turn-a"}), |_, _| Ok(()))
             .await
             .unwrap();
         assert_eq!(
@@ -511,3 +660,4 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
+

@@ -4,6 +4,11 @@
 
 ## 未发布
 
+- 聊天请求按 Codex 的格式附带 `client_metadata`（会话、线程、窗口、轮次与 turn metadata），窗口 ID 改为 Codex 的 `<会话>:0` 形式；仅对非 `api.openai.com` 的 Base URL 生效，使只允许 Codex 官方客户端的网关（403）可以正常使用配置的 Base URL 和 API Key。
+
+- 模型请求的 Codex TUI 风格 UA 补齐终端标识和客户端版本后缀；聊天与图片请求携带真实的会话、线程、窗口、轮次和请求追踪 ID，重试时保留会话归属并生成新的请求 ID。
+- 支持 `OPENAI_ORGANIZATION`、`OPENAI_PROJECT` 环境变量，仅发送到 HTTPS 默认端口的 `api.openai.com`；流式聊天与图片/模型列表分别声明正确的 Accept，保留 JSON 和 multipart 的 Content-Type，诊断日志同步记录请求头。
+
 - 模型请求统一使用 `codex-tui/0.177.4 (Mac OS 26.5.2; arm64)` User-Agent，并携带 `originator: codex-tui`、`version: 0.177.4`，覆盖聊天、图片生成/编辑及模型列表，诊断日志同步记录这些请求头。
 
 - 流式诊断日志按请求合并，保留完整片段及汇总正文，中断时记录部分回复；日志页默认仅错误，可切换全部及展开关联请求。移除隐私说明，操作按钮移至标题右侧，日志区填满剩余空间。

@@ -104,11 +104,13 @@ impl HttpClientExt for LoggedClient {
         let deadline = self.budget.lock().unwrap().deadline();
         let request_id = crate::store::id();
         let (mut parts, body) = req.into_parts();
-        parts.headers.extend(crate::requests::model_headers());
         let body: Bytes = body.into();
         let mut context = self.context.clone();
         context["requestId"] = json!(request_id);
         context["retryAttempt"] = json!(self.budget.lock().unwrap().attempt());
+        parts.headers.extend(crate::requests::model_headers(&parts.uri.to_string(), &context));
+        parts.headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+        let body = if crate::requests::openai_api(&parts.uri.to_string()) { body } else { crate::requests::codex_body(body, &parts.headers) };
         crate::diagnostics::write(
             "http.request",
             json!({"context":context,"method":parts.method.as_str(),"url":parts.uri.to_string(),"headers":headers(&parts.headers),"body":serde_json::from_slice::<Value>(&body).unwrap_or_else(|_|json!(String::from_utf8_lossy(&body)))}),
@@ -220,6 +222,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
+            let mut previous_request = None;
             for attempt in 0..2 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -229,13 +232,32 @@ mod tests {
                 let read = socket.read(&mut request).unwrap();
                 assert!(read > 0);
                 let request = String::from_utf8_lossy(&request[..read]);
+                let headers: std::collections::HashMap<_, _> = request.lines().skip(1).take_while(|line| !line.is_empty())
+                    .filter_map(|line| line.split_once(':')).map(|(name, value)| (name.to_ascii_lowercase(), value.trim())).collect();
+                assert!(headers["user-agent"].starts_with("codex-tui/0.177.4 (Mac OS 26.5.2; arm64) "));
+                assert!(headers["user-agent"].ends_with(" (codex-tui; 0.177.4)"));
                 for expected in [
-                    "user-agent: codex-tui/0.177.4 (Mac OS 26.5.2; arm64)",
                     "originator: codex-tui",
                     "version: 0.177.4",
+                    "accept: text/event-stream",
+                    "authorization: Bearer test-key",
+                    "session-id: session-a",
+                    "thread-id: session-a",
+                    "x-client-request-id: session-a",
                 ] {
                     assert!(request.lines().any(|line| line.eq_ignore_ascii_case(expected)), "missing {expected}");
                 }
+                let call_id = headers["x-codex-inference-call-id"];
+                uuid::Uuid::parse_str(call_id).unwrap();
+                assert_ne!(previous_request.as_deref(), Some(call_id));
+                previous_request = Some(call_id.to_owned());
+                assert_eq!(headers["x-codex-window-id"], "session-a:0");
+                let metadata: Value = serde_json::from_str(headers["x-codex-turn-metadata"]).unwrap();
+                assert_eq!(metadata["turn_id"], "turn-a");
+                assert_eq!(metadata["session_id"], "session-a");
+                assert_eq!(metadata["window_id"], "session-a:0");
+                assert!(!headers.contains_key("openai-beta"));
+                assert!(!headers.contains_key("content-encoding"));
                 let (status, content_type, body) = if attempt == 0 {
                     (
                         "429 Too Many Requests",
@@ -253,12 +275,13 @@ mod tests {
             }
         });
         let client = LoggedClient {
-            context: json!({}),
+            context: json!({"sessionId":"session-a","messageId":"turn-a"}),
             ..Default::default()
         };
         let request = || {
             Request::builder()
                 .uri(format!("http://{address}"))
+                .header("authorization", "Bearer test-key")
                 .body(Bytes::new())
                 .unwrap()
         };

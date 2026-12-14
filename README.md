@@ -95,6 +95,8 @@ Build output is written to `src-tauri/target/release/bundle/`. Translation dicti
 
 PSD editing uses [PhotoCraft](https://github.com/storytold/photocraft), bundled as a sidecar. `src-tauri/photocraft.json` pins the commit and Rust toolchain; `npm run build:photocraft` fetches that commit, installs the toolchain with rustup if needed, and writes the binary and its license files to `src-tauri/binaries/` (git-ignored). `npm run build` does this automatically. `npm run dev` and `npm run test:rust` work without it; PSD editing is then unavailable and the integration tests are skipped. Set `HAMSTER_PHOTOCRAFT_CLI` to use another binary, `HAMSTER_PHOTOCRAFT_SRC` to build a local checkout, or `HAMSTER_TEST_PSD` to run the integration test against a real PSD. A weekly workflow opens a pull request that moves the pin once the tests pass.
 
+When starting from a terminal, `OPENAI_ORGANIZATION` and `OPENAI_PROJECT` optionally select OpenAI resources. These headers are sent only to `https://api.openai.com` on port 443. Model requests include conversation and request IDs for diagnostics; the configured provider's API key remains the authentication credential.
+
 ### Release
 
 From a clean `main` checkout:
