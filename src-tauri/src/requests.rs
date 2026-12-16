@@ -38,6 +38,7 @@ fn model_headers_with_env(base: &str, context: &Value, env: impl Fn(&str) -> Opt
         let window = format!("{session}:0");
         insert("x-codex-window-id", &window);
         insert("session-id", session);
+        insert("session_id", session);
         insert("thread-id", session);
         insert("x-client-request-id", session);
         insert("x-codex-inference-call-id", &request_id);
@@ -267,6 +268,11 @@ pub(crate) fn validate_source_images(references: &[String], marker: Option<&str>
 async fn image_deadline<T>(duration: std::time::Duration, request: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(duration, request).await.map_err(|_| "agent.imageTimeout".to_string())?
 }
+/// Codex sends edit inputs inline as an Images API data URL, never as multipart.
+fn image_data_url(s: &AppState, file: &str, mime: &str) -> Result<Value> {
+    let bytes = std::fs::read(crate::image_path(s, file)?).map_err(|e| e.to_string())?;
+    Ok(json!({"image_url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))}))
+}
 const PRESERVE_TRANSPARENCY: &str = "Preserve the transparent background and alpha channel of Image 1. Output an RGBA PNG with transparency; never flatten onto black or any other solid background.";
 
 fn has_transparency(bytes: &[u8]) -> Result<bool> {
@@ -309,17 +315,9 @@ async fn create_image_request(
         prompt.push_str(PRESERVE_TRANSPARENCY);
     }
     let request = if !references.is_empty() {
-        let mut form = reqwest::multipart::Form::new().text("model", model.to_owned()).text("prompt", prompt.to_owned()).text("n", "1").text("response_format", "b64_json");
-        for (index, file) in inputs.iter().enumerate() {
-            let bytes = std::fs::read(crate::image_path(s, file)?).map_err(|e| e.to_string())?;
-            let part = reqwest::multipart::Part::bytes(bytes).file_name(format!("reference-{index}.{}", file.rsplit('.').next().unwrap_or("png"))).mime_str(crate::image_mime(file)).map_err(|e| e.to_string())?;
-            form = form.part(if inputs.len() == 1 { "image" } else { "image[]" }, part);
-        }
-        if let Some(file) = mask {
-            let bytes = std::fs::read(crate::image_path(s, file)?).map_err(|e|e.to_string())?;
-            form = form.part("mask", reqwest::multipart::Part::bytes(bytes).file_name("mask.png").mime_str("image/png").map_err(|e|e.to_string())?);
-        }
-        s.client.post(url(string(provider, "baseUrl"), "/images/edits")?).multipart(form)
+        let mut body = json!({"model":model,"prompt":prompt,"n":1,"response_format":"b64_json","images":inputs.iter().map(|file| image_data_url(s, file, crate::image_mime(file))).collect::<Result<Vec<_>>>()?});
+        if let Some(file) = mask { body["mask"] = image_data_url(s, file, "image/png")?; }
+        s.client.post(url(string(provider, "baseUrl"), "/images/edits")?).json(&body)
     } else {
         s.client
             .post(url(string(provider, "baseUrl"), "/images/generations")?)
@@ -387,6 +385,7 @@ mod tests {
         assert_eq!(headers["openai-organization"], "org-a");
         assert_eq!(headers["openai-project"], "proj-a");
         assert_eq!(headers["session-id"], "session-a");
+        assert_eq!(headers["session_id"], "session-a");
         assert_eq!(headers["thread-id"], "session-a");
         assert_eq!(headers["x-client-request-id"], "session-a");
         assert_eq!(headers["x-codex-inference-call-id"], "request-a");
@@ -404,7 +403,7 @@ mod tests {
         let models = model_headers_with_env("https://provider.example/v1", &json!({}), env);
         uuid::Uuid::parse_str(models["x-client-request-id"].to_str().unwrap()).unwrap();
         uuid::Uuid::parse_str(models["x-codex-window-id"].to_str().unwrap()).unwrap();
-        for header in ["session-id", "thread-id", "x-codex-turn-metadata", "x-codex-inference-call-id", "authorization", "chatgpt-account-id", "openai-beta", "content-encoding", "x-codex-exclude"] {
+        for header in ["session-id", "session_id", "thread-id", "x-codex-turn-metadata", "x-codex-inference-call-id", "authorization", "chatgpt-account-id", "openai-beta", "content-encoding", "x-codex-exclude"] {
             assert!(!models.contains_key(header), "unexpected {header}");
         }
     }
@@ -539,6 +538,7 @@ mod tests {
                 }
                 if request_index <= 1 {
                     assert_eq!(headers["session-id"], "session-a");
+                    assert_eq!(headers["session_id"], "session-a");
                     assert_eq!(headers["thread-id"], "session-a");
                     assert_eq!(headers["x-client-request-id"], "session-a");
                     uuid::Uuid::parse_str(headers["x-codex-inference-call-id"]).unwrap();
@@ -552,22 +552,21 @@ mod tests {
                     .to_lowercase()
                     .contains("authorization: bearer test-key"));
                 if index == 1 || index >= 3 {
-                    assert!(headers["content-type"].starts_with("multipart/form-data; boundary="));
+                    assert_eq!(headers["content-type"], "application/json");
                     assert!(request.starts_with("POST /v1/images/edits"));
-                    assert!(request.contains("reference-0.png"));
+                    assert!(request.contains("\"images\":[{\"image_url\":\"data:image/png;base64,"));
                     if index == 1 {
-                        assert!(request.contains("reference-1.png"));
-                        assert_eq!(request.matches("name=\"image[]\"").count(), 2);
-                        assert!(request.contains("name=\"mask\""));
+                        assert_eq!(request.matches("\"image_url\"").count(), 3);
+                        assert!(request.contains("\"mask\":{\"image_url\":\"data:image/png;base64,"));
                         assert!(!request.contains(PRESERVE_TRANSPARENCY));
                     } else {
                         assert!(request.contains(PRESERVE_TRANSPARENCY));
                         if index == 3 {
-                            assert!(request.contains("name=\"image\""));
+                            assert_eq!(request.matches("\"image_url\"").count(), 1);
                         } else {
-                            assert_eq!(request.matches("name=\"image[]\"").count(), 2);
+                            assert_eq!(request.matches("\"image_url\"").count(), 2);
                             assert!(request.contains("Image 2 is the same original"));
-                            assert!(!request.contains("name=\"mask\""));
+                            assert!(!request.contains("\"mask\""));
                         }
                     }
                 } else {

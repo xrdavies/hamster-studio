@@ -4,6 +4,7 @@
 
 ## 未发布
 
+- 图片编辑改为 Codex/上游标准的 JSON 请求体：源图与蒙版以 `images` / `mask` 的 data URL 内联发送（不再是 multipart），并对流式模型请求补发 `session_id`（Codex 官方通道使用的连字符/下划线两种写法），减少上游网关的兼容问题。
 - 聊天请求按 Codex 的格式附带 `client_metadata`（会话、线程、窗口、轮次与 turn metadata），窗口 ID 改为 Codex 的 `<会话>:0` 形式；仅对非 `api.openai.com` 的 Base URL 生效，使只允许 Codex 官方客户端的网关（403）可以正常使用配置的 Base URL 和 API Key。
 
 - 模型请求的 Codex TUI 风格 UA 补齐终端标识和客户端版本后缀；聊天与图片请求携带真实的会话、线程、窗口、轮次和请求追踪 ID，重试时保留会话归属并生成新的请求 ID。
